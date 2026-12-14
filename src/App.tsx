@@ -510,7 +510,7 @@ export default function App() {
         }
       })
       .catch((err) => {
-        console.error("[Startup Sync] Offline or failed to load remote user profile. Falling back to local reset check:", err);
+        console.warn("[Startup Sync] Offline or failed to load remote user profile. Falling back to local reset check:", err);
         // Fallback to doing daily reset check directly on local user
         const { updatedUser, wasReset } = performDailyResetForUser(user);
         if (wasReset) {

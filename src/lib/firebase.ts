@@ -1,8 +1,13 @@
 import { initializeApp } from "firebase/app";
 import { 
-  getFirestore, 
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc, 
-  getDoc, 
+  getDoc,
+  getDocFromCache,
+  getDocFromServer,
   setDoc, 
   updateDoc, 
   collection, 
@@ -13,6 +18,7 @@ import {
   disableNetwork,
   setLogLevel
 } from "firebase/firestore";
+import firebaseConfig from "../../firebase-applet-config.json";
 import {
   capSerializedSessions,
   GenericHistorySession,
@@ -56,19 +62,25 @@ import {
 import { getDeterministicAvatar } from "../utils/avatar";
 import { getSafeDateString } from "../utils/dateUtils";
 
-// Read configuration from the provisioned firebase applet config
-const firebaseConfig = {
-  apiKey: "AIzaSyBBwBGAskrj4yPyUjclAPNCC4uzVhMIfwk",
-  authDomain: "gen-lang-client-0125275339.firebaseapp.com",
-  projectId: "gen-lang-client-0125275339",
-  storageBucket: "gen-lang-client-0125275339.firebasestorage.app",
-  messagingSenderId: "202618466870",
-  appId: "1:202618466870:web:7344cd8d1f4f0823989e97",
-};
-
-// Initialize Firebase
+// Initialize Firebase using the provisioned firebase-applet-config.json
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, "ai-studio-aibasededucation-e226d905-d477-4f84-aefe-c91b1fb4a3ca");
+function createFirestoreDb() {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+export const db = createFirestoreDb();
 export const auth = getAuth(app);
 
 export type { ConfirmationResult };
@@ -220,8 +232,8 @@ if (typeof localStorage !== 'undefined') {
   const quotaTime = localStorage.getItem('gramin_firestore_quota_exceeded_time');
   if (quotaTime) {
     const elapsed = Date.now() - parseInt(quotaTime, 10);
-    // Keep quota exceeded flag active for 6 hours
-    if (elapsed < 6 * 60 * 60 * 1000) {
+    // Short 5-minute cooldown so transient or older quota flags do not keep Firestore offline for hours
+    if (elapsed < 5 * 60 * 1000) {
       isQuotaExceeded = true;
       disableNetwork(db).catch(() => {});
     } else {
@@ -230,8 +242,35 @@ if (typeof localStorage !== 'undefined') {
   }
 }
 
+async function testConnection() {
+  if (isQuotaExceeded) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.warn("Firestore connection check: client is offline or unreachable; falling back to local cache.");
+    }
+  }
+}
+if (typeof window !== 'undefined') {
+  testConnection();
+}
+
 export function isFirestoreQuotaExceeded(): boolean {
   return isQuotaExceeded;
+}
+
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const code = String((error as any)?.code || '').toLowerCase();
+  const errMessage = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    (code === 'failed-precondition' && errMessage.includes('offline')) ||
+    errMessage.includes('client is offline') ||
+    errMessage.includes('failed to get document because the client is offline') ||
+    errMessage.includes('network error') ||
+    errMessage.includes('failed to fetch')
+  );
 }
 
 export function markFirestoreQuotaExceeded(): void {
@@ -262,6 +301,10 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     errMessage.includes("cannot be written because its size")
   ) {
     console.warn("[Firestore Document Limit] Document write exceeded size limit. Local state preserved.", errMessage);
+    return;
+  }
+  if (isFirestoreOfflineError(error)) {
+    console.warn(`[Firestore Offline Fallback] Skipping ${operationType} on ${path || 'unknown'}: ${errMessage}`);
     return;
   }
   const errInfo: FirestoreErrorInfo = {
@@ -552,20 +595,60 @@ export function sanitizeFirestoreUserData(
   return sanitized;
 }
 
+function readCachedLocalUser(mobile: string): FirestoreUser | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    for (const key of ['gramin_student_session', 'gramin_admin_session']) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.mobile === mobile) {
+        return parsed as FirestoreUser;
+      }
+    }
+  } catch {
+    // ignore storage parse errors
+  }
+  return null;
+}
+
 /**
- * Fetch a user profile by mobile number.
+ * Fetch a user profile by mobile number, falling back cleanly to Firestore cache / local session if offline.
  */
 export async function getFirebaseUser(mobile: string): Promise<FirestoreUser | null> {
-  if (isQuotaExceeded) return null;
+  if (!mobile) return null;
   const path = `users/${mobile}`;
+  const userDocRef = doc(db, "users", mobile);
+
+  if (isQuotaExceeded) {
+    try {
+      const cacheSnap = await getDocFromCache(userDocRef);
+      if (cacheSnap.exists()) return cacheSnap.data() as FirestoreUser;
+    } catch {
+      // ignore cache miss
+    }
+    return readCachedLocalUser(mobile);
+  }
+
   try {
-    const userDocRef = doc(db, "users", mobile);
     const docSnap = await getDoc(userDocRef);
     if (docSnap.exists()) {
       return docSnap.data() as FirestoreUser;
     }
     return null;
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      try {
+        const cacheSnap = await getDocFromCache(userDocRef);
+        if (cacheSnap.exists()) {
+          return cacheSnap.data() as FirestoreUser;
+        }
+      } catch {
+        // ignore cache miss
+      }
+      console.warn(`[Firestore Offline Fallback] Returning cached profile for ${path}`);
+      return readCachedLocalUser(mobile);
+    }
     handleFirestoreError(error, OperationType.GET, path);
     return null;
   }
@@ -792,6 +875,21 @@ export async function getUserStudyHistory<T extends GenericHistorySession = Gene
       updatedAt: typeof data?.updatedAt === 'number' ? data.updatedAt : 0
     };
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      try {
+        const cacheSnap = await getDocFromCache(doc(db, "users", mobile, "study_history", safeId));
+        if (cacheSnap.exists()) {
+          const data = cacheSnap.data() as any;
+          return {
+            sessions: parseSessionList<T>(data?.sessions) as T[],
+            updatedAt: typeof data?.updatedAt === 'number' ? data.updatedAt : 0
+          };
+        }
+      } catch {
+        // ignore cache miss
+      }
+      return null;
+    }
     handleFirestoreError(error, OperationType.GET, path);
     return null;
   }
